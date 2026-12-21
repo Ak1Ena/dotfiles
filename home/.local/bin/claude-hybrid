@@ -1,0 +1,47 @@
+#!/bin/bash
+# claude-hybrid: one-command launch of Claude Code against the hybrid router.
+# Main model runs on the LAN Qwen gateway (routed by model prefix "qwen");
+# everything else passes through to Anthropic with the user's claude.ai
+# login. Session runs in a sandbox config dir so live config is untouched.
+# Starts the router on 127.0.0.1:8318 if it is not already running.
+
+ROUTER=~/.local/bin/hybrid-router
+SETTINGS=~/.claude/hybrid-settings.json
+CONFIG_DIR=/tmp/cc-hybrid
+
+# Reject user-passed --settings: it would replace the hybrid settings.
+for a; do
+  case $a in
+    --) break ;;
+    --settings|--settings=*) echo "claude-hybrid: --settings would replace the hybrid router settings; not supported" >&2; exit 1 ;;
+  esac
+done
+
+# Sandbox config dir (macOS clears /tmp between reboots, so self-heal).
+mkdir -p "$CONFIG_DIR" || { echo "claude-hybrid: cannot create $CONFIG_DIR" >&2; exit 1; }
+
+# Seed login credentials only if the sandbox has none, so a /login done
+# inside the sandbox session is never overwritten.
+if [ ! -f "$CONFIG_DIR/.credentials.json" ]; then
+  if [ -f "$HOME/.claude/.credentials.json" ]; then
+    cp "$HOME/.claude/.credentials.json" "$CONFIG_DIR/.credentials.json"
+    chmod 600 "$CONFIG_DIR/.credentials.json"
+  else
+    echo "claude-hybrid: warning: $HOME/.claude/.credentials.json missing; relying on keychain login" >&2
+  fi
+fi
+
+# Start the router only if 8318 does not answer (any HTTP status = up).
+router_up() {
+  curl -s -o /dev/null -m 2 http://127.0.0.1:8318/v1/models >/dev/null 2>&1
+}
+if ! router_up; then
+  nohup "$ROUTER" >> "$HOME/.cache/hybrid-router.log" 2>&1 &
+  sleep 1
+  if ! router_up; then
+    echo "claude-hybrid: router failed to start on 127.0.0.1:8318; see $HOME/.cache/hybrid-router.log" >&2
+    exit 1
+  fi
+fi
+
+exec env CLAUDE_CONFIG_DIR="$CONFIG_DIR" claude --settings "$SETTINGS" "$@"

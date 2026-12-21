@@ -7,6 +7,7 @@ Highlights:
 - `home/.claude/hooks/qc-gate.sh` is a QC gate. Claude cannot end a turn after 10+ changed code lines until the `reviewer` agent has run and `guardrail` returns `VERDICT: PASS` on the current change. Self-test: `bash home/.claude/hooks/qc-gate.test.sh`. The workflow and a design for showing it inside Claude Code are in `docs/claude-workflow.html` (open it in a browser).
 - `home/.claude/dev-mods/workflow-rail/` is a Claude Code plugin that shows the workflow live: a `Plan · Build · Prove · QC · Report` band above the prompt, a `QC:` status line, the task title, a QC pane via `/workflow`, and teammate dots in the tmux status bar (`@wf_team`) in c-team. It reads `qc-gate.sh status`. settings.json enables it from a local directory marketplace; on a new machine run `claude plugin install workflow-rail@workflow-rail-local` if it does not load. Tests: `cd home/.claude/dev-mods/workflow-rail && claude plugin test`. Band style options: `docs/workflow-band-styles.html`.
 - `home/.claude/settings.json` caps context growth (auto-compact window, Bash/MCP output limits).
+- `home/.local/bin/claude-hybrid` runs Claude Code with the main model on a self-hosted gateway (e.g. a LAN Qwen gateway) while everything else passes through to Anthropic with your own claude.ai login (intended to keep account features like Artifacts working — not end-to-end verified, see Pitfalls in the docs) — a loopback-only `hybrid-router` plus a sandboxed config dir. Docs: `docs/claude-hybrid.md`.
 
 ## Claude Code mods (pick what you want)
 

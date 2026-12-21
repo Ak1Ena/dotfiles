@@ -21,3 +21,6 @@
 .tmux/tmux.conf
 .claude/dev-mods/thai-translate
 .claude/dev-mods/header-tray
+.local/bin/hybrid-router
+.local/bin/claude-hybrid
+.claude/hybrid-settings.json

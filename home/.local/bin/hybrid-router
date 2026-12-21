@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""hybrid-router: loopback-only Anthropic-API router (python3 stdlib only).
+
+Routing (only for paths under /v1 whose JSON body has a string "model"):
+  model starts with MODEL_PREFIX ("qwen")
+      -> Qwen gateway (HYBRID_GATEWAY_URL), same path, Authorization replaced
+         with the gateway Bearer key (read from ~/.qwen/settings.json at startup),
+         DIRECT connection (proxy env bypassed).
+  any other model, or no model body
+      -> https://api.anthropic.com, same path, client auth headers
+         (Authorization / x-api-key) forwarded VERBATIM (subscription
+         pass-through). Also DIRECT (the local HTTPS_PROXY does TLS
+         interception with a private CA); TLS verified against the macOS
+         system CA bundle /etc/ssl/cert.pem.
+
+Security: binds 127.0.0.1 only; NO client authentication in v1 — any
+local process can use it. Never log auth values or response bodies.
+
+Env config: PORT (default 8318), HYBRID_BIND, HYBRID_GATEWAY_URL (default:
+model.baseUrl from ~/.qwen/settings.json, trailing /v1 stripped),
+HYBRID_MODEL_PREFIX, HYBRID_TIMEOUT (seconds, default 600).
+"""
+import json
+import os
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = int(os.environ.get("PORT", "8318"))
+BIND = os.environ.get("HYBRID_BIND", "127.0.0.1")
+ANTHROPIC_URL = "https://api.anthropic.com"
+MODEL_PREFIX = os.environ.get("HYBRID_MODEL_PREFIX", "qwen")
+TIMEOUT = float(os.environ.get("HYBRID_TIMEOUT", "600"))
+LOG_PATH = os.path.expanduser("~/.cache/hybrid-router.log")
+QWEN_SETTINGS = os.path.expanduser("~/.qwen/settings.json")
+
+HOP_BY_HOP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "transfer-encoding", "upgrade",
+}
+# Headers forwarded to the gateway (client auth is replaced, not forwarded).
+GATEWAY_ALLOWED_HEADERS = {
+    "anthropic-version", "content-type", "accept", "anthropic-beta",
+    "user-agent",
+}
+
+LOG_FH = None
+
+
+def log(line):
+    global LOG_FH
+    out = "%s %s" % (time.strftime("%Y-%m-%dT%H:%M:%S%z"), line)
+    try:
+        print(out, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+    try:
+        if LOG_FH is None:
+            os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+            LOG_FH = open(LOG_PATH, "a")
+        LOG_FH.write(out + "\n")
+        LOG_FH.flush()
+    except Exception:
+        pass
+
+
+def load_gateway_key():
+    try:
+        with open(QWEN_SETTINGS) as fh:
+            data = json.load(fh)
+        key = data["env"]["QWEN_GATEWAY_API_KEY"]
+        if not key:
+            raise ValueError("empty key")
+        return key
+    except Exception as exc:
+        log("FATAL: cannot load gateway key from %s: %s" % (QWEN_SETTINGS, exc))
+        sys.exit(1)
+
+
+def load_gateway_url():
+    """Gateway base URL: HYBRID_GATEWAY_URL, else model.baseUrl from the
+    Qwen Code settings (~/.qwen/settings.json). A trailing /v1 is stripped:
+    the gateway serves the Anthropic API at its root."""
+    url = os.environ.get("HYBRID_GATEWAY_URL") or ""
+    if not url:
+        try:
+            with open(QWEN_SETTINGS) as fh:
+                url = json.load(fh)["model"]["baseUrl"]
+        except Exception:
+            url = ""
+    if not url:
+        log("FATAL: set HYBRID_GATEWAY_URL or define model.baseUrl in %s" % QWEN_SETTINGS)
+        sys.exit(1)
+    return url.rstrip("/").removesuffix("/v1")
+
+
+GATEWAY_URL = load_gateway_url()
+GATEWAY_KEY = load_gateway_key()
+
+# Gateway upstream: DIRECT, bypassing any proxy env.
+GATEWAY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# Anthropic upstream: also DIRECT (the local HTTPS_PROXY on 8788 does TLS
+# interception with its own CA, which fails verification). Homebrew python
+# ships no CA store, so use the macOS system bundle (full verification).
+CA_BUNDLE = os.environ.get("HYBRID_CA_BUNDLE", "/etc/ssl/cert.pem")
+if os.path.exists(CA_BUNDLE):
+    _ctx = ssl.create_default_context(cafile=CA_BUNDLE)
+else:
+    _ctx = ssl.create_default_context()
+ANTHROPIC_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    urllib.request.HTTPSHandler(context=_ctx),
+)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    server_version = "hybrid-router/1.0"
+
+    def log_message(self, fmt, *args):  # silence default access logging
+        pass
+
+    def do_GET(self):
+        self.proxy()
+
+    def do_POST(self):
+        self.proxy()
+
+    def do_PUT(self):
+        self.proxy()
+
+    def do_PATCH(self):
+        self.proxy()
+
+    def do_DELETE(self):
+        self.proxy()
+
+    def do_HEAD(self):
+        self.proxy()
+
+    # ---- request body -------------------------------------------------
+    def read_body(self):
+        """Return (body_bytes, error_string). error None on success."""
+        te = (self.headers.get("transfer-encoding") or "").lower()
+        if "chunked" in te:
+            chunks = []
+            while True:
+                line = self.rfile.readline(65537).strip()
+                if not line:
+                    return b"", "truncated chunked body"
+                try:
+                    size = int(line.split(b";")[0], 16)
+                except ValueError:
+                    return b"", "bad chunk size"
+                if size == 0:
+                    while True:  # consume trailers
+                        tl = self.rfile.readline(65537)
+                        if tl in (b"\r\n", b"\n", b""):
+                            break
+                    return b"".join(chunks), None
+                data = self.rfile.read(size)
+                if len(data) != size:
+                    return b"", "truncated chunk"
+                chunks.append(data)
+                self.rfile.read(2)  # CRLF after chunk
+        cl = self.headers.get("content-length")
+        if cl is not None:
+            try:
+                n = int(cl)
+            except ValueError:
+                return b"", "bad content-length"
+            if self.command in ("GET", "HEAD") and n == 0:
+                return b"", None
+            data = self.rfile.read(n)
+            if len(data) != n:
+                return b"", "truncated body"
+            return data, None
+        if self.command in ("GET", "HEAD"):
+            return b"", None
+        return b"", "request body has no Content-Length or chunked framing"
+
+    # ---- routing + relaying --------------------------------------------
+    def send_json(self, status, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except Exception:
+            pass
+
+    def proxy(self):
+        t0 = time.time()
+        path = self.path
+        body, err = self.read_body()
+        if err:
+            log("%s %s -> 400 (%s)" % (self.command, path, err))
+            return self.send_json(
+                400,
+                {"type": "error",
+                 "error": {"type": "invalid_request_error", "message": err}},
+            )
+
+        model = None
+        if path.startswith("/v1") and body:
+            try:
+                parsed = json.loads(body)
+                if isinstance(parsed, dict) and isinstance(parsed.get("model"), str):
+                    model = parsed["model"]
+            except Exception:
+                model = None
+
+        gateway = model is not None and model.startswith(MODEL_PREFIX)
+        upstream = GATEWAY_URL if gateway else ANTHROPIC_URL
+
+        req = urllib.request.Request(
+            upstream + path, data=body if body else None, method=self.command
+        )
+        for key, val in self.headers.items():
+            lk = key.lower()
+            if lk in HOP_BY_HOP or lk == "host":
+                continue
+            if gateway:
+                if lk not in GATEWAY_ALLOWED_HEADERS:
+                    continue  # client auth must NOT reach the gateway
+            req.add_header(key, val)  # verbatim passthrough incl. client auth
+        if gateway:
+            req.add_header("Authorization", "Bearer " + GATEWAY_KEY)
+
+        opener = GATEWAY_OPENER if gateway else ANTHROPIC_OPENER
+        try:
+            resp = opener.open(req, timeout=TIMEOUT)
+        except urllib.error.HTTPError as http_err:
+            resp = http_err  # forward upstream error status/body as-is
+        except Exception as exc:
+            log("%s %s model=%s -> %s ERROR %s" %
+                (self.command, path, model, upstream, exc))
+            return self.send_json(
+                502,
+                {"type": "error",
+                 "error": {"type": "api_error",
+                           "message": "upstream connection failed: %s" % exc}},
+            )
+
+        try:
+            status, streamed = self.relay(resp, t0)
+        except Exception as exc:  # client disconnect, broken pipe, timeout
+            log("%s %s model=%s -> %s RELAY-ABORT %s" %
+                (self.command, path, model, upstream, exc))
+            return
+        log("%s %s model=%s -> %s status=%s%s %.2fs" %
+            (self.command, path, model, upstream, status,
+             " stream" if streamed else "", time.time() - t0))
+
+    def relay(self, resp, t0):
+        ctype = (resp.headers.get("content-type") or "").lower()
+        stream = "text/event-stream" in ctype
+        status = getattr(resp, "status", None) or resp.code
+        self.send_response(status)
+        for key, val in resp.headers.items():
+            lk = key.lower()
+            if lk in HOP_BY_HOP or lk == "content-length":
+                continue
+            self.send_header(key, val)
+        if stream:
+            self.end_headers()
+            while True:
+                chunk = resp.read(8192)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+            try:
+                resp.close()
+            except Exception:
+                pass
+            return status, True
+        data = resp.read()
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+            self.wfile.flush()
+        return status, False
+
+
+def main():
+    server = ThreadingHTTPServer((BIND, PORT), Handler)
+    server.daemon_threads = True
+    log("hybrid-router listening on %s:%s (gateway=%s prefix=%s timeout=%ss "
+        "upstreams: direct, TLS verified vs %s)" %
+        (BIND, PORT, GATEWAY_URL, MODEL_PREFIX, TIMEOUT, CA_BUNDLE))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
