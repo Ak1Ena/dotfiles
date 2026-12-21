@@ -19,12 +19,15 @@ done
 
 # Sandbox config dir (macOS clears /tmp between reboots, so self-heal).
 mkdir -p "$CONFIG_DIR" || { echo "claude-hybrid: cannot create $CONFIG_DIR" >&2; exit 1; }
+# Refuse a pre-existing dir owned by someone else (e.g. a pre-seeded
+# /tmp entry): its .credentials.json must not be adopted or overwritten.
+[ -O "$CONFIG_DIR" ] || { echo "claude-hybrid: $CONFIG_DIR is not owned by the current user; refusing to use it" >&2; exit 1; }
 
 # Seed login credentials only if the sandbox has none, so a /login done
 # inside the sandbox session is never overwritten.
 if [ ! -f "$CONFIG_DIR/.credentials.json" ]; then
   if [ -f "$HOME/.claude/.credentials.json" ]; then
-    cp "$HOME/.claude/.credentials.json" "$CONFIG_DIR/.credentials.json"
+    cp "$HOME/.claude/.credentials.json" "$CONFIG_DIR/.credentials.json" || { echo "claude-hybrid: failed to copy credentials into $CONFIG_DIR" >&2; exit 1; }
     chmod 600 "$CONFIG_DIR/.credentials.json"
   else
     echo "claude-hybrid: warning: $HOME/.claude/.credentials.json missing; relying on keychain login" >&2
@@ -36,7 +39,11 @@ router_up() {
   curl -s -o /dev/null -m 2 http://127.0.0.1:8318/v1/models >/dev/null 2>&1
 }
 if ! router_up; then
-  nohup "$ROUTER" >> "$HOME/.cache/hybrid-router.log" 2>&1 &
+  # The router writes its own log file, so drop its output here (the old
+  # >> redirect duplicated every log line). Pin PORT/HYBRID_BIND so an
+  # exported PORT or HYBRID_BIND in the shell cannot move or expose it.
+  mkdir -p "$HOME/.cache"  # the redirect/log write needs the dir to exist
+  env PORT=8318 HYBRID_BIND=127.0.0.1 nohup "$ROUTER" >/dev/null 2>&1 &
   sleep 1
   if ! router_up; then
     echo "claude-hybrid: router failed to start on 127.0.0.1:8318; see $HOME/.cache/hybrid-router.log" >&2

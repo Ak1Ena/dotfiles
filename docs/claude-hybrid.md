@@ -17,7 +17,7 @@ claude-hybrid
 
 - The sandbox config dir (`/tmp/cc-hybrid`) keeps experimental sessions away from your live `~/.claude` state. Credentials are copied in **only if the sandbox has none**, so a `/login` done inside the sandbox is never overwritten. The dir self-heals (macOS clears `/tmp` on reboot).
 - The router binds `127.0.0.1` only and has **no client authentication** in v1 — any process running as your user can use it. Do not change the bind without adding auth.
-- Streaming (SSE) is relayed unbuffered. Upstream TLS is fully verified (macOS system CA bundle; override with `HYBRID_CA_BUNDLE`). Requests are logged without auth values or bodies.
+- Streaming (SSE) is relayed as it arrives for chunked upstreams (both supported backends use chunked framing, verified); a connection-close-framed SSE response may buffer instead. Upstream TLS is fully verified (macOS system CA bundle; override with `HYBRID_CA_BUNDLE`). Requests are logged without auth values or bodies.
 
 ## Requirements
 

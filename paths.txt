@@ -24,3 +24,4 @@
 .local/bin/hybrid-router
 .local/bin/claude-hybrid
 .claude/hybrid-settings.json
+.local/bin/README.md
