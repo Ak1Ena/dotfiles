@@ -57,6 +57,24 @@ The wrapper starts `hybrid-router` automatically when `127.0.0.1:8318` does not 
 
 Inside the session, verify both halves: `/status` should show the gateway model, a trivial question proves the gateway brain, and asking for an Artifact proves the Anthropic pass-through with your login.
 
+## Feature coverage — what works with a gateway model
+
+Rule of thumb: **client-side and account-side features work; model-tied features are gateway-dependent.**
+
+| Layer | Examples | Status |
+|---|---|---|
+| Client-side (Claude Code machinery) | tools (Bash/Edit/Read…), hooks, agents/subagents, MCP servers, skills, plugins, permissions | ✅ works — these run inside the CLI, not the model |
+| Account-side (Anthropic pass-through with your login) | Artifacts, connectors | ✅ by design — verify once per setup (see Run) |
+| Model routing | `qwen*` → your gateway; `claude-*` → real Anthropic with your login | ✅ verified headlessly 2026-12 |
+| Model-tied behavior | thinking format, accepted effort levels, context window, tool-use quality, structured outputs | ⚠️ whatever your gateway/model supports — expect quality differences vs Claude |
+| Anthropic-only | fast mode, priority tier, server tools (code execution, computer use), Claude in Chrome / claude.ai itself | ❌ not available on the gateway route |
+
+Notes:
+
+- Prompts and skills tuned for Claude models may behave differently on a gateway model — the brain, not the plumbing, changed.
+- Agent definitions must avoid `effort: medium` if your gateway rejects it (see Pitfalls).
+- You can still call `claude-*` models in the same session (`--model claude-sonnet-5-5`): those requests pass through to Anthropic with your login and spend subscription quota.
+
 ## Router configuration (env vars)
 
 | Variable | Default | Meaning |
